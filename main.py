@@ -8,10 +8,10 @@ import joblib
 import numpy as np
 
 from sklearn.ensemble import RandomForestClassifier
-from sklearn.metrics import classification_report
 from sklearn.model_selection import train_test_split
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
+from sklearn.metrics import classification_report, confusion_matrix
 
 
 EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
@@ -173,7 +173,7 @@ def cargar_dataset(data_dir):
    carpetas = [p for p in data_dir.iterdir() if p.is_dir()]
 
    if not carpetas:
-      raise ValueError("La carpeta data no tiene subcarpetas de clases.")
+      raise ValueError("La carpeta de datos no tiene subcarpetas de clases.")
 
    for carpeta in carpetas:
       etiqueta = carpeta.name
@@ -206,10 +206,15 @@ def entrenar(data_dir, modelo_path):
 
    conteo = Counter(y)
 
+   print("Imágenes por clase:")
+
+   for clase, cantidad in conteo.items():
+      print(f"{clase}: {cantidad}")
+
    modelo = Pipeline([
       ("scaler", StandardScaler()),
       ("clf", RandomForestClassifier(
-         n_estimators=200,
+         n_estimators=300,
          random_state=42,
          class_weight="balanced"
       ))
@@ -233,20 +238,55 @@ def entrenar(data_dir, modelo_path):
 
       pred = modelo.predict(X_test)
 
-      print("Evaluación del modelo:")
+      print("\nEvaluación del modelo:")
       print(classification_report(y_test, pred))
+
+      print("Matriz de confusión:")
+      print(modelo.classes_)
+      print(confusion_matrix(y_test, pred, labels=modelo.classes_))
 
    joblib.dump(modelo, modelo_path)
 
-   print(f"Modelo guardado en: {modelo_path}")
+   print(f"\nModelo guardado en: {modelo_path}")
 
 
-def predecir(imagen_path, modelo_path, salida_dir="salida"):
-   modelo_path = Path(modelo_path)
+def predecir_con_modelo(modelo, features):
+   etiqueta = modelo.predict([features])[0]
+   confianza = None
 
-   if not modelo_path.exists():
+   if hasattr(modelo, "predict_proba"):
+      probs = modelo.predict_proba([features])[0]
+      clases = modelo.classes_
+
+      indice = int(np.argmax(probs))
+      etiqueta = clases[indice]
+      confianza = float(probs[indice])
+
+   return etiqueta, confianza
+
+
+def limpiar_tipo_grieta(etiqueta):
+   nombres = {
+      "grieta_fina": "fina",
+      "grieta_media": "media",
+      "grieta_grave": "grave"
+   }
+
+   return nombres.get(etiqueta, etiqueta)
+
+
+def predecir(imagen_path, modelo_binario_path, modelo_tipos_path, salida_dir="salida"):
+   modelo_binario_path = Path(modelo_binario_path)
+   modelo_tipos_path = Path(modelo_tipos_path)
+
+   if not modelo_binario_path.exists():
       raise FileNotFoundError(
-         "No existe el modelo. Primero entrena con: python app.py train"
+         f"No existe el modelo binario: {modelo_binario_path}"
+      )
+
+   if not modelo_tipos_path.exists():
+      raise FileNotFoundError(
+         f"No existe el modelo de tipos de grieta: {modelo_tipos_path}"
       )
 
    salida_dir = Path(salida_dir)
@@ -256,30 +296,40 @@ def predecir(imagen_path, modelo_path, salida_dir="salida"):
 
    features, anotada, mask = extraer_caracteristicas(img)
 
-   modelo = joblib.load(modelo_path)
+   modelo_binario = joblib.load(modelo_binario_path)
 
-   etiqueta = modelo.predict([features])[0]
+   etiqueta_binaria, confianza_binaria = predecir_con_modelo(
+      modelo_binario,
+      features
+   )
 
-   confianza = None
+   if etiqueta_binaria == "sin_grieta":
+      resultado = "Sin grieta"
 
-   if hasattr(modelo, "predict_proba"):
-      probs = modelo.predict_proba([features])[0]
-      clases = modelo.classes_
+      if confianza_binaria is not None:
+         resultado += f" ({confianza_binaria:.2%})"
 
-      confianza = float(max(probs))
-      etiqueta = clases[int(np.argmax(probs))]
+   else:
+      modelo_tipos = joblib.load(modelo_tipos_path)
 
-   texto = etiqueta
+      etiqueta_tipo, confianza_tipo = predecir_con_modelo(
+         modelo_tipos,
+         features
+      )
 
-   if confianza is not None:
-      texto += f" ({confianza:.2%})"
+      tipo = limpiar_tipo_grieta(etiqueta_tipo)
+
+      resultado = f"Con grieta: Tipo de grieta {tipo}"
+
+      if confianza_tipo is not None:
+         resultado += f" ({confianza_tipo:.2%})"
 
    cv2.putText(
       anotada,
-      texto,
+      resultado,
       (20, 40),
       cv2.FONT_HERSHEY_SIMPLEX,
-      1,
+      0.8,
       (0, 0, 255),
       2
    )
@@ -292,14 +342,14 @@ def predecir(imagen_path, modelo_path, salida_dir="salida"):
    cv2.imwrite(str(ruta_anotada), anotada)
    cv2.imwrite(str(ruta_mask), mask)
 
-   print(f"Clasificación: {texto}")
+   print(f"Clasificación: {resultado}")
    print(f"Imagen con detección: {ruta_anotada}")
    print(f"Máscara generada: {ruta_mask}")
 
 
 def main():
    parser = argparse.ArgumentParser(
-      description="Prototipo detector de grietas sin GUI"
+      description="Detector de grietas en dos etapas"
    )
 
    sub = parser.add_subparsers(dest="cmd")
@@ -310,7 +360,8 @@ def main():
 
    p_pred = sub.add_parser("predict", help="Predecir una imagen")
    p_pred.add_argument("--image", required=True)
-   p_pred.add_argument("--model", default="modelo_grietas.joblib")
+   p_pred.add_argument("--binary-model", default="modelo_binario.joblib")
+   p_pred.add_argument("--type-model", default="modelo_grietas.joblib")
    p_pred.add_argument("--out", default="salida")
 
    args = parser.parse_args()
@@ -320,7 +371,12 @@ def main():
          entrenar(args.data, args.model)
 
       elif args.cmd == "predict":
-         predecir(args.image, args.model, args.out)
+         predecir(
+            args.image,
+            args.binary_model,
+            args.type_model,
+            args.out
+         )
 
       else:
          parser.print_help()
@@ -328,7 +384,6 @@ def main():
    except Exception as e:
       print(f"[ERROR] {e}")
       sys.exit(1)
-   #end
 
 
 if __name__ == "__main__":
